@@ -18,6 +18,12 @@ export const routeSchema = z.discriminatedUnion("store", [
     .strict(),
 ]);
 export const inputSchema = z
-  .object({ route: routeSchema, accountKey: z.string().min(1).optional() })
+  .object({
+    route: routeSchema,
+    accountKey: z.string().min(1).optional(),
+    // The Claude Code config directory of a Claude Code login, whose settings.json may set
+    // the proxy its requests use. Kept out of `route` so a login keeps its identity.
+    configDir: z.string().min(1).optional(),
+  })
   .strict();
 export type UsageInput = z.infer<typeof inputSchema>;

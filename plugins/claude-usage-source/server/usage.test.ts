@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,8 +10,12 @@ import { fetchUsage, discover } from "./usage.js";
 import { inputSchema, type UsageInput } from "../shared/input.js";
 import { hashAccountKey, type UsageReport } from "@getpaseo/plugin/server/usage";
 
+/** The input discovery returns for the Claude Code login in `directory`. */
 function credentialInput(directory: string): UsageInput {
-  return { route: { store: "claude", path: join(directory, ".credentials.json") } };
+  return {
+    route: { store: "claude", path: join(directory, ".credentials.json") },
+    configDir: directory,
+  };
 }
 
 function writeClaudeCredentials(
@@ -1107,6 +1114,77 @@ it("discovery and fetch share the explicit Claude credential route", async () =>
   }
 });
 
+describe("a Claude Code login whose settings set a proxy", () => {
+  let directory: string;
+  let proxy: Server;
+  let tunnels: string[];
+  const network: typeof fetch = async (url) => {
+    throw new Error(`Must not use the daemon's network for ${String(url)}`);
+  };
+
+  beforeEach(async () => {
+    directory = mkdtempSync(join(tmpdir(), "claude-settings-proxy-"));
+    tunnels = [];
+    proxy = createServer();
+    proxy.on("connect", (request, socket) => {
+      tunnels.push(request.url ?? "");
+      socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+  });
+
+  afterEach(async () => {
+    proxy.closeAllConnections();
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function writeSettings(env: Record<string, string>): void {
+    writeFileSync(join(directory, "settings.json"), JSON.stringify({ env }));
+  }
+
+  function proxyUrl(): string {
+    return `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  }
+
+  it("discovery locates the login's settings and asks for its profile through the proxy", async () => {
+    writeClaudeCredentials(directory, "settings-proxy-discovery");
+    writeSettings({ HTTPS_PROXY: proxyUrl() });
+
+    const accounts = await discover(
+      { kind: "global" },
+      { claudeHome: directory, home: directory, env: {}, platform: "linux" },
+      network,
+    );
+
+    expect(accounts.map((account) => account.input)).toEqual([credentialInput(directory)]);
+    expect(tunnels).toEqual(["api.anthropic.com:443"]);
+  });
+
+  it("fetches usage through the proxy instead of the daemon's network", async () => {
+    writeClaudeCredentials(directory, "settings-proxy-fetch");
+    writeSettings({ HTTPS_PROXY: proxyUrl() });
+
+    await expect(fetchUsage(credentialInput(directory), network)).rejects.toThrow(
+      "Proxy refused the tunnel to api.anthropic.com:443 with 502",
+    );
+    expect(tunnels).toEqual(["api.anthropic.com:443"]);
+  });
+
+  it("keeps the daemon's network when NO_PROXY in the settings covers the Claude API", async () => {
+    writeClaudeCredentials(directory, "settings-no-proxy-fetch");
+    writeSettings({ HTTPS_PROXY: proxyUrl(), NO_PROXY: ".anthropic.com" });
+
+    const report = await fetchUsage(credentialInput(directory), async () =>
+      jsonResponse(makeClaudeResponse()),
+    );
+
+    expect(report.status).toBe("available");
+    expect(tunnels).toEqual([]);
+  });
+});
+
 it("bounds cached profiles across many token rotations", async () => {
   let calls = 0;
   const fetchProfile: typeof fetch = async () => {
@@ -1190,6 +1268,7 @@ it("keeps an expired Keychain login without calling the network and prefers Keyc
         provider: "claude",
         input: {
           route: { store: "keychain", service: "Claude Code-credentials", account: "fixture" },
+          configDir: directory,
         },
       },
     ]);

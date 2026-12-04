@@ -1,4 +1,5 @@
 import { discoverOmp, piAuthPath, readHarness, type StoreLookup } from "./stores.js";
+import { proxyGet, readSettingsProxy, type HttpGet } from "./settings-proxy.js";
 import type { UsageInput } from "../shared/input.js";
 import {
   assertNotRateLimited,
@@ -30,6 +31,7 @@ const ApiNumberSchema = z.coerce.number().finite();
 const execFileAsync = promisify(execFile);
 const CLAUDE_KEYCHAIN_TIMEOUT_MS = 2_000;
 const CLAUDE_OAUTH_BETA = "oauth-2025-04-20";
+const CLAUDE_API_HOST = "api.anthropic.com";
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 
 const ClaudeCredentialsSchema = z.object({
@@ -384,11 +386,20 @@ interface ClaudeCredentialLookup extends StoreLookup {
   claudeHome?: string;
 }
 
-function claudeCredentialPath(lookup: ClaudeCredentialLookup): string {
+function claudeConfigDir(lookup: ClaudeCredentialLookup): string {
   const home = lookup.home ?? homedir();
   const env = lookup.env ?? process.env;
-  const claudeHome = lookup.claudeHome ?? env.CLAUDE_CONFIG_DIR ?? join(home, ".claude");
-  return join(claudeHome, ".credentials.json");
+  return lookup.claudeHome ?? env.CLAUDE_CONFIG_DIR ?? join(home, ".claude");
+}
+
+/**
+ * How a login reaches the Claude API: through the proxy its Claude Code settings set, as
+ * Claude Code itself connects, or else `direct` under the daemon's own network policy.
+ */
+async function claudeTransport(input: UsageInput, direct: HttpGet): Promise<HttpGet> {
+  if (!input.configDir) return direct;
+  const proxy = await readSettingsProxy(input.configDir, CLAUDE_API_HOST);
+  return proxy ? proxyGet(proxy) : direct;
 }
 
 async function keychainCredentialRecord(
@@ -407,7 +418,7 @@ async function keychainCredentialRecord(
 export async function discover(
   scope: UsageScope,
   lookup: ClaudeCredentialLookup = {},
-  fetchApi: typeof fetch = fetch,
+  fetchApi: HttpGet = fetch,
 ): Promise<UsageAccount[]> {
   if (scope.kind === "session")
     lookup = {
@@ -444,7 +455,7 @@ export async function discover(
       const profile = await readProfile(
         credentials.oauth.accessToken,
         login,
-        fetchApi,
+        await claudeTransport(input, fetchApi),
         lookup.now ?? Date.now,
       );
       if ("status" in profile) {
@@ -483,9 +494,11 @@ function claudeKeychainRoute(lookup: ClaudeCredentialLookup) {
 
 async function claudeRoute(lookup: ClaudeCredentialLookup): Promise<UsageInput> {
   const route = claudeKeychainRoute(lookup);
+  const configDir = claudeConfigDir(lookup);
+  const located = configDir ? { configDir } : {};
   return (await keychainCredentialRecord(lookup, route))
-    ? { route }
-    : { route: { store: "claude", path: claudeCredentialPath(lookup) } };
+    ? { route, ...located }
+    : { route: { store: "claude", path: join(configDir, ".credentials.json") }, ...located };
 }
 
 async function globalRoutes(
@@ -700,7 +713,7 @@ function extraUsageDetails(extraUsage: ClaudeUsageResponse["extra_usage"]): Usag
 
 export async function fetchUsage(
   input: UsageInput,
-  fetchApi: typeof fetch = fetch,
+  fetchApi: HttpGet = fetch,
   credentialLookup: ClaudeCredentialLookup = {},
 ): Promise<UsageReport> {
   async function callClaudeApi(
@@ -708,7 +721,7 @@ export async function fetchUsage(
     login: string,
     now: number,
   ): Promise<ClaudeUsageResponse | number> {
-    const res = await callOAuthApi({ path: "usage", token, login, fetchApi, now });
+    const res = await callOAuthApi({ path: "usage", token, login, fetchApi: transport, now });
     if (res.status === 401 || res.status === 403) return res.status;
     if (!res.ok) throw new Error(`Claude usage API returned ${res.status}`);
     clearRateLimit(login);
@@ -733,6 +746,7 @@ export async function fetchUsage(
   const { oauth } = credentials;
   const now = credentialLookup.now ?? Date.now;
   const login = loginKey(input);
+  const transport = await claudeTransport(input, fetchApi);
   let verification: LoginVerification;
   let resp: ClaudeUsageResponse | number;
   try {
@@ -740,7 +754,7 @@ export async function fetchUsage(
       token: oauth.accessToken,
       login,
       accountKey: input.accountKey,
-      fetchApi,
+      fetchApi: transport,
       now,
     });
     if (!verification.ok)
@@ -786,7 +800,7 @@ interface OAuthApiCall {
   path: "usage" | "profile";
   token: string;
   login: string;
-  fetchApi: typeof fetch;
+  fetchApi: HttpGet;
   now: number;
 }
 
@@ -799,7 +813,7 @@ async function callOAuthApi({
   now,
 }: OAuthApiCall): Promise<Response> {
   assertNotRateLimited(login, now);
-  const response = await fetchApi(`https://api.anthropic.com/api/oauth/${path}`, {
+  const response = await fetchApi(`https://${CLAUDE_API_HOST}/api/oauth/${path}`, {
     signal: AbortSignal.timeout(15_000),
     headers: {
       Authorization: `Bearer ${token}`,
@@ -833,7 +847,7 @@ interface VerifyLoginAccount {
   token: string;
   login: string;
   accountKey: string | undefined;
-  fetchApi: typeof fetch;
+  fetchApi: HttpGet;
   now: () => number;
 }
 
@@ -866,7 +880,7 @@ function pruneProfileCache(now: number): void {
 async function readProfile(
   token: string,
   login: string,
-  fetchApi: typeof fetch,
+  fetchApi: HttpGet,
   now: () => number,
 ): Promise<ClaudeIdentity> {
   const tokenHash = hashAccountKey(token);

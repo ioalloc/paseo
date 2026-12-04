@@ -505,6 +505,12 @@ are treated as unset, with one warning naming the variable in `daemon.log`.
 Agent and terminal environments are unchanged. System proxy settings and SOCKS-only
 `ALL_PROXY` configurations are not supported.
 
+The Claude usage source sends a Claude Code login's profile and usage requests through the
+proxy that the `env` block of that login's `settings.json` sets, read by the same rules, because
+that is the proxy Claude Code itself uses. The file is the one in the login's config directory
+(`CLAUDE_CONFIG_DIR` or `~/.claude`). When that file sets no proxy, or its `NO_PROXY` covers
+`api.anthropic.com`, the requests follow the daemon's policy. Pi and OMP logins always do.
+
 ## Deployment models
 
 1. **Local daemon** (default): `paseo daemon start` on `127.0.0.1:6767`
