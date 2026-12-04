@@ -70,6 +70,23 @@ PASEO_DEV_RESET_HOME=1 npm run dev            # clear and reseed the derived wor
 
 In Paseo-managed worktree services, use the injected service environment rather than hardcoded root checkout ports.
 
+### Run the checkout as your daemon
+
+`npm run daemon:checkout` runs the `~/.paseo` daemon on this checkout's code. It builds the server
+stack, asks before stopping the running daemon, and starts it with the checkout's CLI. A failed
+build leaves the running daemon in place. Pass `--no-build` to restart on the current build,
+`--yes` to skip the question, and `--home <path>` for another home. It refuses to stop a daemon
+the desktop app manages, or the daemon of the agent that runs it.
+
+The shortcuts each run the wrong code:
+
+- `paseo daemon restart` replaces only the worker. The supervisor keeps the code it started with.
+- The global `paseo daemon start` starts the installed version.
+- `npm install -g ./packages/cli` installs the published `@getpaseo/server` that the CLI's
+  `package.json` pins, not the checkout.
+
+`daemon start` takes its address from the home's `config.json` and ignores `PASEO_LISTEN`.
+
 ### Expo Router
 
 Route ownership, startup restore, and native blank-screen gotchas live in
